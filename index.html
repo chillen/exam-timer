@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exam Timer</title>
+<style>
+  :root { --bg: #fff; --fg: #111; --scale: 1; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #111; --fg: #eee; } }
+  :root[data-theme="light"] { --bg: #fff; --fg: #111; }
+  :root[data-theme="dark"] { --bg: #111; --fg: #eee; }
+
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: system-ui, sans-serif;
+    display: grid;
+    grid-template-rows: 1fr auto 1fr;
+    justify-items: center;
+    overflow: hidden;
+  }
+  body:not(.active) { cursor: none; }
+
+  #time {
+    grid-row: 2;
+    position: relative;
+    font-size: calc(min(35vw, 60vh) * var(--scale));
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  .long #time { font-size: calc(min(22vw, 60vh) * var(--scale)); }
+  .setup #time { opacity: 0.4; }
+  #label {
+    position: absolute;
+    left: 100%;
+    bottom: 0.12em;
+    margin-left: 0.1em;
+    font-size: 0.2em;
+  }
+
+  #below {
+    grid-row: 3;
+    align-self: start;
+    width: 100%;
+    text-align: center;
+    font-size: calc(min(4vw, 6vh) * var(--scale));
+  }
+  #status:empty, #over:empty { display: none; }
+  #status, #over { margin-top: 0.3em; }
+  #over { opacity: 0.5; font-size: 0.7em; }
+  #note { outline: none; min-height: 1.3em; padding: 0.3em 1em; }
+
+  #hint {
+    position: fixed;
+    top: 1rem;
+    width: 100%;
+    text-align: center;
+    opacity: 0.6;
+  }
+
+  #controls {
+    position: fixed;
+    bottom: 1rem;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 0 1rem;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.5s, visibility 0.5s;
+  }
+  .active #controls { opacity: 1; visibility: visible; }
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    padding: 0.3em 0.8em;
+    white-space: nowrap;
+    opacity: 0.6;
+    cursor: pointer;
+  }
+  button:hover { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="time"><span id="big"></span><span id="label"></span></div>
+<div id="below">
+  <div id="status"></div>
+  <div id="over"></div>
+  <div id="note" contenteditable="plaintext-only" tabindex="-1" spellcheck="false"></div>
+</div>
+<div id="hint"></div>
+<div id="controls">
+  <button id="go" tabindex="-1"></button>
+  <button id="reset" data-key="r" tabindex="-1">Reset</button>
+  <button data-key="-" tabindex="-1">Zoom−</button>
+  <button data-key="+" tabindex="-1">Zoom+</button>
+  <button id="seconds" data-key="s" tabindex="-1"></button>
+  <button id="view" data-key="c" tabindex="-1"></button>
+  <button data-key="d" tabindex="-1">Theme</button>
+  <button id="awake" data-key="w" tabindex="-1"></button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const note = $('note');
+const params = new URLSearchParams(location.search);
+const fmt = new Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit' });
+
+let state = 'setup'; // setup, running, paused, done
+let digits = '';     // typed HHMMSS, filled from the right
+let endAt = 0;
+let left = 0;
+let endParam = params.get('end');
+let view = params.get('view') === 'clock' ? 'clock' : 'timer';
+let scale = Number(params.get('size')) / 100 || 1;
+let theme = params.get('theme');
+let awake = params.get('awake') !== 'off';
+let showSeconds = params.get('seconds') === 'on';
+let armed = null, armTimer, idleTimer, wakeLock;
+
+const t = (params.get('t') || '').match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+if (t) digits = hms((t[1] || 0) * 3600 + (t[2] || 0) * 60 + (t[3] || 0) * 1, true).replace(/:/g, '');
+note.textContent = params.get('note') || '';
+
+const saved = JSON.parse(sessionStorage.getItem('timer'));
+if (saved && saved.search === location.search) ({ state, digits, endAt, left, endParam } = saved);
+else if (endParam) start(parseEnd(endParam));
+
+function pad(n) { return String(n).padStart(2, '0'); }
+function hms(sec, withSec) {
+  const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60;
+  return pad(h) + ':' + pad(m) + (withSec ? ':' + pad(sec % 60) : '');
+}
+function total() {
+  const d = digits.padStart(6, '0');
+  return +d.slice(0, 2) * 3600 + +d.slice(2, 4) * 60 + +d.slice(4);
+}
+
+function parseEnd(s) {
+  const [h, m] = s.split(':').map(Number);
+  return new Date().setHours(h, m, 0, 0);
+}
+
+function clockParts(time) {
+  const parts = fmt.formatToParts(time);
+  const period = parts.find(p => p.type === 'dayPeriod');
+  const rest = parts.filter(p => p.type !== 'dayPeriod').map(p => p.value).join('').trim();
+  return [rest, period ? period.value : ''];
+}
+
+function overtime(ms) {
+  const s = Math.floor(ms / 1000);
+  return s < 60 ? `+${s} seconds` : `+${Math.floor(s / 60)}:${pad(s % 60)}`;
+}
+
+function start(end) {
+  if (!end && !total()) return;
+  endAt = end || Date.now() + total() * 1000;
+  state = 'running';
+  keepAwake();
+}
+
+function pause() { left = endAt - Date.now(); state = 'paused'; }
+function resume() { endAt = Date.now() + left; state = 'running'; }
+function reset() { state = 'setup'; endParam = null; }
+
+function arm(key, msg, fn) {
+  if (armed === key) { disarm(); fn(); return; }
+  armed = key;
+  $('hint').textContent = msg;
+  clearTimeout(armTimer);
+  armTimer = setTimeout(disarm, 2000);
+}
+
+function toggleAwake() {
+  awake = !awake;
+  $('hint').textContent = awake ? 'Screen will stay awake' : 'Screen may sleep';
+  clearTimeout(armTimer);
+  armTimer = setTimeout(disarm, 2000);
+  if (awake) keepAwake();
+  else if (wakeLock) wakeLock.release();
+}
+
+function disarm() { armed = null; $('hint').textContent = ''; }
+
+function toggleTheme() {
+  const dark = theme ? theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  theme = dark ? 'light' : 'dark';
+}
+
+function handle(k) {
+  if (armed && k !== armed) disarm();
+  if (state === 'setup' && /^\d$/.test(k)) digits = (digits + k).slice(-6);
+  else if (state === 'setup' && k === 'backspace') digits = digits.slice(0, -1);
+  else if (state === 'setup' && k === 'enter') start();
+  else if (k === 'p' && state === 'running') arm('p', 'Pause? Press again to confirm', pause);
+  else if (k === 'p' && state === 'paused') resume();
+  else if (k === 'r' && state !== 'setup') arm('r', 'Reset? Press again to confirm', reset);
+  else if (k === '+' || k === '=') scale += 0.1;
+  else if (k === '-') scale = Math.max(0.2, scale - 0.1);
+  else if (k === 's') showSeconds = !showSeconds;
+  else if (k === 'c') view = view === 'clock' ? 'timer' : 'clock';
+  else if (k === 'd') toggleTheme();
+  else if (k === 'w') toggleAwake();
+  else if (k === '/') { note.focus(); getSelection().selectAllChildren(note); }
+  else return false;
+
+  scale = Math.round(scale * 10) / 10;
+  save();
+  render();
+  return true;
+}
+
+function save() {
+  syncUrl();
+  const search = location.search;
+  sessionStorage.setItem('timer', JSON.stringify({ state, digits, endAt, left, endParam, search }));
+}
+
+function syncUrl() {
+  const p = new URLSearchParams();
+  const sec = total();
+  if (sec) p.set('t', `${Math.floor(sec / 3600)}h${Math.floor(sec / 60) % 60}m` + (sec % 60 ? `${sec % 60}s` : ''));
+  if (endParam) p.set('end', endParam);
+  if (scale !== 1) p.set('size', Math.round(scale * 100));
+  if (theme) p.set('theme', theme);
+  if (view === 'clock') p.set('view', 'clock');
+  if (!awake) p.set('awake', 'off');
+  if (showSeconds) p.set('seconds', 'on');
+  if (note.textContent) p.set('note', note.textContent);
+  const q = p.toString();
+  history.replaceState(null, '', q ? '?' + q : location.pathname);
+}
+
+function render() {
+  const now = Date.now();
+  if (state === 'running' && now >= endAt) state = 'done';
+  const ms = state === 'paused' ? left : endAt - now;
+  let big, label = '', status = '', over = '';
+
+  if (view === 'clock') [big, label] = clockParts(now);
+  else if (state === 'setup') big = digits.padStart(6, '0').replace(/(..)(..)(..)/, '$1:$2:$3');
+  else if (state === 'done') big = hms(0, showSeconds);
+  else if (showSeconds) big = hms(Math.ceil(ms / 1000), true);
+  else if (ms > 60000) big = hms(Math.ceil(ms / 60000) * 60, false);
+  else {
+    big = Math.ceil(ms / 1000);
+    label = big === 1 ? 'second' : 'seconds';
+  }
+
+  if (state === 'paused') status = 'Paused';
+  else if (state === 'done') { status = "Time's up"; over = overtime(now - endAt); }
+  else if (state === 'running' && view === 'clock') status = 'Ends at ' + fmt.format(endAt);
+
+  $('big').textContent = big;
+  $('label').textContent = label;
+  $('status').textContent = status;
+  $('over').textContent = over;
+
+  $('go').hidden = state === 'done';
+  $('go').dataset.key = state === 'setup' ? 'enter' : 'p';
+  $('go').textContent = { setup: 'Start', running: 'Pause', paused: 'Resume' }[state] || '';
+  $('reset').hidden = state === 'setup';
+  $('view').textContent = view === 'clock' ? 'Timer' : 'Clock';
+  $('awake').textContent = awake ? 'Stay awake: on' : 'Stay awake: off';
+  $('seconds').textContent = showSeconds ? 'Seconds: on' : 'Seconds: off';
+
+  document.body.classList.toggle('setup', state === 'setup' && view === 'timer');
+  document.body.classList.toggle('long', view === 'timer' && (state === 'setup' || showSeconds));
+  document.documentElement.style.setProperty('--scale', scale);
+  if (theme) document.documentElement.dataset.theme = theme;
+}
+
+async function keepAwake() {
+  if (!awake) return;
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+
+addEventListener('keydown', e => {
+  if (e.target === note) {
+    if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); note.blur(); }
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (handle(e.key.toLowerCase())) e.preventDefault();
+});
+
+document.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+  b.blur();
+  handle(b.dataset.key);
+}));
+
+$('below').addEventListener('click', () => note.focus());
+note.addEventListener('input', save);
+
+addEventListener('mousemove', () => {
+  document.body.classList.add('active');
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => document.body.classList.remove('active'), 3000);
+});
+
+addEventListener('beforeunload', e => {
+  if (state === 'running' || state === 'paused') e.preventDefault();
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') keepAwake();
+});
+
+keepAwake();
+save();
+render();
+setInterval(render, 250);
+</script>
+</body>
+</html>
